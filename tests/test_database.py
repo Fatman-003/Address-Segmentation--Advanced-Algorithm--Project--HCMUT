@@ -1,20 +1,16 @@
-from dataclasses import FrozenInstanceError
-import importlib.util
+import csv
 import io
 import json
 from pathlib import Path
-import sys
+import random
 import tempfile
+import unicodedata
 import unittest
 from unittest.mock import patch
 
-from src.database import build_index
-from src.database.normalizer import CATEGORIES, normalize_key, strip_prefix
+from src.database import DatabaseEntry, build_index
+from src.database.normalizer import CATEGORIES, normalize_key
 from src.database.trie import WordTrie
-
-
-ROOT = Path(__file__).resolve().parents[1]
-SEARCH_ROOT = ROOT / "clone" / "Address-Segmentation--Advanced-Algorithm--Project--HCMUT-feature-searching"
 
 
 class DatabaseTests(unittest.TestCase):
@@ -22,135 +18,158 @@ class DatabaseTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
+        for category in CATEGORIES:
+            self.write(category, [])
 
-    def write(self, name, text):
-        (self.directory / name).write_text(text, encoding="utf-8-sig")
+    def write(self, category, names):
+        with (self.directory / f"{category}.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["canonical"])
+            writer.writerows((name,) for name in names)
 
-    def test_txt_normalization_duplicates_collisions_and_categories(self):
-        self.write("streets.txt", "Đường Mới\nDuong Moi\nĐường Mới\n\nĐường 3/2\nQuang Trung\n")
-        self.write("wards.txt", "Phường Tân Phú\nXã Tân Phú\nQuang Trung\n")
-        self.write("provinces.txt", "Hồ Chí Minh\n")
+    def test_normalization_folds_accents_preserves_canonical_and_punctuation(self):
+        name = "Nguy\u1ec5n Th\u1ecb \u0110\u1ecbnh"
+        self.write("street", [name, "3/2", "A-B"])
         index = build_index(self.directory)
-        self.assertEqual(index.exact_lookup("street", "duong moi"), ["Đường Mới", "Duong Moi"])
-        self.assertEqual(index.exact_lookup("street", "Đ. 3 / 2"), ["Đường 3/2"])
-        self.assertEqual(index.exact_lookup("ward", "tan phu"), ["Phường Tân Phú", "Xã Tân Phú"])
-        self.assertEqual(index.exact_lookup("province", "Quang Trung"), [])
-        self.assertEqual(index.exact_lookup("street", "DuongMoi"), ["Đường Mới", "Duong Moi"])
-        self.assertEqual(index.exact_lookup("street", "duong moii"), [])
-        self.assertEqual(index.exact_lookup("street", ""), [])
-        self.assertEqual(index.stats()["counts"], {"street": 4, "ward": 3, "province": 1})
-        self.assertEqual(normalize_key("Đ. 3 / 2 - A_B"), "d 3/2 a b")
+        self.assertEqual(index.exact_lookup("street", "  " + name.upper().replace(" ", "\t  ") + " "), (name,))
+        self.assertEqual(index.exact_lookup("street", "Nguyen Thi Dinh"), (name,))
+        self.assertEqual(index.entries("street")[0].normalized, "nguyen thi dinh")
+        for query in (name.replace(" ", ""), "3 / 2", "A B", "Nguy"):
+            self.assertEqual(index.exact_lookup("street", query), ())
+        self.assertEqual(index.exact_lookup("street", "3/2"), ("3/2",))
 
-    def test_prefix_is_whole_word_unique_and_bounded(self):
-        self.write("streets.txt", "Nguyễn Thị Minh Khai\nNguyễn Thị Định\n")
-        self.write("aliases.json", json.dumps({"street": {"Nguyễn Thị Minh Khai": ["nguyen thi minh khai extended"]}}))
+    def test_unicode_nfc_nfd_and_casefold(self):
+        name = "H\u00e0 N\u1ed9i"
+        self.write("province", [name, "Stra\u00dfe"])
         index = build_index(self.directory)
-        self.assertEqual(index.prefix_lookup("street", "nguyen thi"), ["Nguyễn Thị Minh Khai", "Nguyễn Thị Định"])
-        self.assertEqual(index.prefix_lookup("street", "nguyen thi", 1), ["Nguyễn Thị Minh Khai"])
-        self.assertEqual(index.prefix_lookup("street", "nguy"), [])
-        self.assertEqual(index.prefix_lookup("street", "", 10), [])
-        self.assertEqual(index.prefix_lookup("street", "nguyen", 0), [])
-        self.assertEqual(index.prefix_lookup("street", "nguyen", -1), [])
+        self.assertEqual(index.exact_lookup("province", unicodedata.normalize("NFD", name)), (name,))
+        self.assertEqual(index.exact_lookup("province", "STRASSE"), ("Stra\u00dfe",))
+        self.assertEqual(index.exact_lookup("province", "Ha Noi"), (name,))
+        self.assertEqual(normalize_key(unicodedata.normalize("NFD", name)), "ha noi")
+        self.assertEqual(normalize_key("ĐẶNG Đặng dang"), "dang dang dang")
 
-    def test_alias_collisions_keep_only_loaded_targets(self):
-        self.write("provinces.txt", "Hồ Chí Minh\nHà Nội\n")
-        self.write("aliases.json", json.dumps({"province": {
-            "Hồ Chí Minh": ["TP HCM", "shared", "TP HCM"],
-            "Hà Nội": ["shared"], "Missing": ["invented"]}}))
+    def test_accent_collisions_retain_all_canonicals(self):
+        names = ["Nguyễn Thị Định", "Nguyễn Thị Đinh"]
+        self.write("street", names + [names[0]])
         index = build_index(self.directory)
-        self.assertEqual(index.exact_lookup("province", "tphcm"), ["Hồ Chí Minh"])
-        self.assertEqual(index.exact_lookup("province", "shared"), ["Hồ Chí Minh", "Hà Nội"])
-        self.assertEqual(index.exact_lookup("province", "invented"), [])
-        self.assertNotIn("Missing", index.aliases["province"])
+        for query in ("nguyen thi dinh", *names):
+            self.assertEqual(index.exact_lookup("street", query), tuple(names))
+        self.assertEqual(len(index.entries("street")), 2)
 
-    def test_no_alias_invented_or_canonical_prefix_rewritten(self):
-        self.write("province.csv", "canonical\nThành phố Hồ Chí Minh\n")
+    def test_accented_and_unaccented_queries_in_all_categories(self):
+        cases = (("street", "Nguyễn Trãi", "Nguyen Trai"),
+                 ("ward", "Bến Thành", "Ben Thanh"),
+                 ("province", "Cao Bằng", "cao bang"))
+        for category, canonical, query in cases:
+            self.write(category, [canonical])
         index = build_index(self.directory)
-        self.assertEqual(index.exact_lookup("province", "Ho Chi Minh"), ["Thành phố Hồ Chí Minh"])
-        self.assertEqual(index.exact_lookup("province", "TP HCM"), [])
-        self.assertTrue(index.contains_canonical("Thành phố Hồ Chí Minh", "province"))
-        self.assertFalse(index.contains_canonical("Ho Chi Minh"))
+        for category, canonical, query in cases:
+            self.assertEqual(index.exact_lookup(category, query), (canonical,))
+            self.assertEqual(index.exact_lookup(category, canonical), (canonical,))
+            self.assertEqual(index.entries(category)[0].canonical, canonical)
+            self.assertEqual(index.entries(category)[0].normalized, query.casefold())
 
-    def test_csv_combined_with_quoted_multiline_and_blank_cells(self):
-        self.write("sample.csv", 'ID,text,province,ward,street\n1,"OCR,\ntext",Hà Nội,,An Dương\n2,text,,Bến Thành,\n')
+    def test_only_identical_canonicals_are_deduplicated(self):
+        names = ["Alpha", "ALPHA", "Alpha", " Alpha "]
+        self.write("street", names)
         index = build_index(self.directory)
-        self.assertEqual(index.stats()["total_entries"], 3)
-        self.assertEqual(index.exact_lookup("street", "Ngách 32/36 Phố An Dương"), ["An Dương"])
-        self.assertEqual(index.exact_lookup("ward", "p ben thanh"), ["Bến Thành"])
+        self.assertEqual(index.exact_lookup("street", "alpha"), ("Alpha", "ALPHA", " Alpha "))
+        self.assertEqual(len(index.entries("street")), 3)
+        self.assertEqual(index.entries("street")[-1].canonical, " Alpha ")
 
-    def test_json_and_jsonl_formats(self):
-        self.write("streets.json", json.dumps(["3/2", {"canonical": "An Dương"}]))
-        self.write("records.jsonl", '\n' + json.dumps({"category": "ward", "name": "Bến Thành"}) + '\n')
-        self.write("records.json", json.dumps({"provinces": ["Hà Nội"], "street": None}))
+    def test_no_prefix_alias_house_number_or_typo_handling(self):
+        self.write("street", ["Alpha Beta"])
+        self.write("province", ["City Gamma"])
+        (self.directory / "aliases.json").write_text('{"street":{"Alpha Beta":["AB"]}}')
         index = build_index(self.directory)
-        self.assertEqual(index.stats()["total_entries"], 4)
-        self.assertEqual(index.exact_lookup("street", "3/2"), ["3/2"])
-        self.assertEqual(index.exact_lookup("ward", "ben thanh"), ["Bến Thành"])
+        for query in ("AB", "12 Alpha Beta", "Street Alpha Beta", "Alpha Btea"):
+            self.assertEqual(index.exact_lookup("street", query), ())
+        self.assertEqual(index.exact_lookup("province", "Gamma"), ())
+        self.assertEqual(index.exact_lookup("province", "City Gamma"), ("City Gamma",))
 
-    def test_invalid_inputs_fail_clearly(self):
-        with self.assertRaises(FileNotFoundError):
-            build_index(self.directory / "missing")
-        with self.assertRaises(ValueError):
-            build_index(self.directory)
-        for name, content in (
-            ("street.csv", "wrong\nName\n"),
-            ("sample.csv", "street,ward\nName\n"),
-            ("sample.csv", "street\nName,extra\n"),
-            ("streets.txt", "---\n"),
-            ("records.jsonl", '{"category": "district", "name": "X"}'),
-            ("records.json", '{"province": 42}'),
-            ("records.json", '{"category": "province"}'),
-        ):
-            with self.subTest(name=name, content=content):
-                self.write(name, content)
-                with self.assertRaises(ValueError):
-                    build_index(self.directory)
-                (self.directory / name).unlink()
-        self.write("streets.txt", "An Dương\n")
-        for payload in ([], {"street": {"An Dương": "AD"}}, {"district": {}}):
-            self.write("aliases.json", json.dumps(payload))
-            with self.assertRaises(ValueError):
-                build_index(self.directory)
-
-    def test_read_only_snapshot_and_detached_results(self):
-        self.write("streets.txt", "An Dương\n")
+    def test_category_isolation_and_unknown_category(self):
+        self.write("street", ["Shared"])
         index = build_index(self.directory)
-        self.write("streets.txt", "Changed\n")
-        self.assertEqual(index.exact_lookup("street", "An Duong"), ["An Dương"])
-        result = index.exact_lookup("street", "An Duong")
-        result.clear()
-        self.assertEqual(index.exact_lookup("street", "An Duong"), ["An Dương"])
-        with self.assertRaises(TypeError):
-            index.tries["street"] = None
-        with self.assertRaises(TypeError):
-            index.tries["street"]._root.children["new"] = None
-        with self.assertRaises(FrozenInstanceError):
-            index.tries["street"]._root.canonical = ()
-        with self.assertRaises(FrozenInstanceError):
+        self.assertEqual(index.exact_lookup("ward", "Shared"), ())
+        self.assertEqual(index.entries("province"), ())
+        for call in (lambda: index.entries("district"), lambda: index.exact_lookup("district", "X")):
+            with self.assertRaises(KeyError):
+                call()
+
+    def test_cached_immutable_entries_and_result(self):
+        self.write("street", ["Alpha"])
+        index = build_index(self.directory)
+        self.assertIs(index.entries("street"), index.entries("street"))
+        self.assertIsInstance(index.exact_lookup("street", "Alpha"), tuple)
+        with self.assertRaises(AttributeError):
             index.entries("street")[0].canonical = "Changed"
         with self.assertRaises(TypeError):
-            index.aliases["street"]["An Dương"] = ("AD",)
-        for call in (
-            lambda: index.exact_lookup("district", "X"),
-            lambda: index.prefix_lookup("district", "X"),
-            lambda: index.entries("district"),
-            lambda: index.contains_canonical("X", "district"),
-        ):
-            with self.assertRaises(ValueError):
-                call()
+            index.tries["street"] = None
+        self.write("street", ["Changed"])
+        self.assertEqual(index.exact_lookup("street", "Alpha"), ("Alpha",))
+
+    def test_missing_directory_or_required_csv(self):
+        with self.assertRaises(FileNotFoundError):
+            build_index(self.directory / "missing")
+        (self.directory / "ward.csv").unlink()
+        with self.assertRaises(FileNotFoundError):
+            build_index(self.directory)
+
+    def test_csv_validation(self):
+        for content in ("name\nAlpha\n", "canonical,extra\nAlpha,X\n", "canonical\nAlpha,X\n", 'canonical\n"unfinished', 'canonical\n"  "\n'):
+            with self.subTest(content=content):
+                (self.directory / "street.csv").write_text(content, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    build_index(self.directory)
+
+    def test_csv_quotes_multiline_and_canonical_preservation(self):
+        names = [" A, B ", "Alpha\nBeta", "---"]
+        self.write("street", names)
+        index = build_index(self.directory)
+        self.assertEqual([e.canonical for e in index.entries("street")], names)
+        self.assertEqual(index.exact_lookup("street", "alpha beta"), ("Alpha\nBeta",))
+        self.assertEqual(index.exact_lookup("street", "---"), ("---",))
+
+    def test_empty_queries_and_empty_dictionaries(self):
+        index = build_index(self.directory)
+        self.assertEqual(index.exact_lookup("street", "  "), ())
+        self.assertEqual(index.node_counts()["street"], {"uncompressed": 1, "compressed": 1})
         with self.assertRaises(TypeError):
-            normalize_key(1)
+            index.exact_lookup("street", None)
 
-    def test_long_token_path_does_not_require_recursion(self):
-        key = " ".join(f"word{i}" for i in range(1500))
-        trie = WordTrie.from_pairs([(key, "Canonical"), (key, "Canonical")])
-        self.assertEqual(trie.exact(key), ["Canonical"])
-        self.assertEqual(trie.prefix("word0"), ["Canonical"])
+    def test_compressed_edges_require_every_word(self):
+        trie = WordTrie((DatabaseEntry("A B C", "street", "a b c"),))
+        self.assertEqual(trie.node_count(), 2)
+        for query in ("a", "a b", "a x c", "a b c d", "b c"):
+            self.assertEqual(trie.lookup(query), ())
+        self.assertEqual(trie.lookup("a b c"), ("A B C",))
 
-    def test_main_reuses_real_index(self):
+    def test_terminal_nodes_survive_compression_and_branching(self):
+        names = ("a b", "a b c d", "a b c e", "x y z")
+        entries = tuple(DatabaseEntry(name, "street", name) for name in names)
+        trie = WordTrie(entries)
+        for name in names:
+            self.assertEqual(trie.lookup(name), (name,))
+        self.assertEqual(trie.lookup("a b c"), ())
+        self.assertLess(trie.node_count(), WordTrie(entries, compress=False).node_count())
+
+    def test_seeded_randomized_comparison_and_long_path(self):
+        rng = random.Random(2026)
+        keys = [" ".join(rng.choices(("a", "b", "c", "d"), k=rng.randint(1, 8))) for _ in range(400)]
+        keys += [" ".join(f"word{i}" for i in range(1500))]
+        entries = tuple(DatabaseEntry(f"Name {i}", "street", key) for i, key in enumerate(keys))
+        expected = {}
+        for entry in entries:
+            expected.setdefault(entry.normalized, []).append(entry.canonical)
+        compressed, ordinary = WordTrie(entries), WordTrie(entries, compress=False)
+        for query in keys + ["a b c d a b c d x", "missing", ""]:
+            self.assertEqual(compressed.lookup(query), tuple(expected.get(query, ())))
+            self.assertEqual(compressed.lookup(query), ordinary.lookup(query))
+        self.assertLess(compressed.node_count(), ordinary.node_count())
+
+    def test_main_reuses_index_with_new_tuple_api(self):
         from src.main import run_pipeline
-
-        self.write("streets.txt", "An Dương\n")
+        self.write("street", ["Alpha Beta"])
         observed = []
 
         def segment(raw):
@@ -158,52 +177,14 @@ class DatabaseTests(unittest.TestCase):
 
         def search(segmented, index):
             observed.append(index)
-            matches = index.exact_lookup("street", segmented["spans"][0]["text"])
+            matches = index.exact_lookup("street", segmented["raw_address"])
             return {"street": matches[0] if len(matches) == 1 else None, "ward": None, "province": None}
 
         output = io.StringIO()
         with patch("src.main._load_teammate_functions", return_value=(build_index, segment, search)):
-            run_pipeline(["An Duong", "unknown"], self.directory, output)
+            run_pipeline(["alpha beta", "unknown"], self.directory, output)
         self.assertIs(observed[0], observed[1])
-        self.assertEqual([json.loads(line)["street"] for line in output.getvalue().splitlines()], ["An Dương", None])
-
-
-@unittest.skipUnless((SEARCH_ROOT / "src/searching/dictionary.py").is_file(), "Searching reference clone is unavailable")
-class SearchingCompatibilityTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("_searching_reference", SEARCH_ROOT / "src/searching/dictionary.py")
-        cls.reference = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = cls.reference
-        spec.loader.exec_module(cls.reference)
-        cls.index = build_index(SEARCH_ROOT / "data")
-        cls.dictionary = cls.reference.AddressDictionary.from_directory(SEARCH_ROOT / "data")
-
-    def test_same_canonical_entries_and_normalized_keys(self):
-        for category in CATEGORIES:
-            self.assertEqual(
-                [(e.canonical, e.category, e.normalized) for e in self.index.entries(category)],
-                [(e.canonical, e.category, e.normalized) for e in self.dictionary.entries(category)],
-            )
-
-    def test_exact_matches_agree_for_all_canonical_names_and_aliases(self):
-        for category in CATEGORIES:
-            queries = [entry.canonical for entry in self.index.entries(category)]
-            queries += [alias for values in self.index.aliases[category].values() for alias in values]
-            queries += ["P1", "D3/2", "QL1A", "Ngách 32/36 Phố An Dương", "Hẻm e Cách Mạng Tháng 8", "TP.HCM", "T.P. Ha Noi", "", "unknown"]
-            for query in queries:
-                for variant in (query, normalize_key(query), normalize_key(query).replace(" ", "")):
-                    with self.subTest(category=category, query=variant):
-                        self.assertEqual(self.index.exact_lookup(category, variant), [m.canonical for m in self.dictionary.lookup_exact(variant, category)])
-                        self.assertEqual(normalize_key(variant), self.reference.normalize_text(variant))
-                        self.assertEqual(strip_prefix(normalize_key(variant), category), self.reference.strip_prefix(normalize_key(variant), category))
-
-    def test_existing_fuzzy_search_can_consume_index_entries_without_reading_files(self):
-        dictionary = self.reference.AddressDictionary(
-            {cat: self.index.entries(cat) for cat in CATEGORIES}, aliases=self.index.aliases
-        )
-        for query, category in (("Pastuer", "street"), ("Cáiể Kế", "ward"), ("KháMh Hòa", "province"), ("TP HCM", "province")):
-            self.assertEqual(dictionary.find_best(query, category), self.dictionary.find_best(query, category))
+        self.assertEqual([json.loads(line)["street"] for line in output.getvalue().splitlines()], ["Alpha Beta", None])
 
 
 if __name__ == "__main__":

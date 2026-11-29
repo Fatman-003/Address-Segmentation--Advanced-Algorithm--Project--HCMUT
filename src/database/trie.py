@@ -1,87 +1,70 @@
-from __future__ import annotations
-
 from dataclasses import dataclass, field
-from types import MappingProxyType
-from typing import Iterable, Mapping
+
+from .models import DatabaseEntry
 
 
 @dataclass(slots=True)
-class _BuilderNode:
-    children: dict[str, _BuilderNode] = field(default_factory=dict)
-    canonical: dict[str, None] = field(default_factory=dict)
+class TrieNode:
+    # Non-root nodes store the entire incoming edge label (one or more words).
+    tokens: tuple[str, ...] = ()
+    children: dict[str, 'TrieNode'] = field(default_factory=dict)
+    canonicals: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class _Node:
-    children: Mapping[str, _Node]
-    canonical: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class WordTrie:
-    _root: _Node
+    """Build a word trie once, optionally compress it, then query read-only."""
 
-    @classmethod
-    def from_pairs(cls, pairs: Iterable[tuple[str, str]]) -> WordTrie:
-        root = _BuilderNode()
-        for key, canonical in pairs:
-            words = key.split()
-            if not words:
-                raise ValueError("Cannot insert an empty search key")
-            node = root
-            for word in words:
-                child = node.children.get(word)
-                if child is None:
-                    child = _BuilderNode()
-                    node.children[word] = child
-                node = child
-            node.canonical[canonical] = None
+    def __init__(self, entries: tuple[DatabaseEntry, ...], *, compress: bool = True):
+        self._root = TrieNode()
+        for entry in entries:
+            self._insert(entry)
+        if compress:
+            self._compress()
 
-        frozen: dict[int, _Node] = {}
-        stack = [(root, False)]
-        while stack:
-            node, visited = stack.pop()
-            if not visited:
-                stack.append((node, True))
-                stack.extend((child, False) for child in node.children.values())
-            else:
-                frozen[id(node)] = _Node(
-                    MappingProxyType({word: frozen[id(child)] for word, child in node.children.items()}),
-                    tuple(node.canonical),
-                )
-        return cls(frozen[id(root)])
-
-    def _walk(self, key: str) -> _Node | None:
-        words = key.split()
-        if not words:
-            return None
+    def _insert(self, entry: DatabaseEntry) -> None:
         node = self._root
-        for word in words:
-            node = node.children.get(word)
-            if node is None:
-                return None
-        return node
+        for word in entry.normalized.split():
+            if word not in node.children:
+                node.children[word] = TrieNode(tokens=(word,))
+            node = node.children[word]
+        node.canonicals += (entry.canonical,)
 
-    def exact(self, key: str) -> list[str]:
-        node = self._walk(key)
-        return list(node.canonical) if node else []
-
-    def prefix(self, key: str, limit: int = 10) -> list[str]:
-        if limit <= 0:
-            return []
-        root = self._walk(key)
-        if root is None:
-            return []
-        result: list[str] = []
-        seen: set[str] = set()
-        stack = [root]
+    def _compress(self) -> None:
+        """Merge nonterminal unary paths. Never merge away a terminal node."""
+        stack = list(self._root.children.values())
         while stack:
             node = stack.pop()
-            for canonical in node.canonical:
-                if canonical not in seen:
-                    seen.add(canonical)
-                    result.append(canonical)
-                    if len(result) == limit:
-                        return result
-            stack.extend(reversed(tuple(node.children.values())))
-        return result
+            label = list(node.tokens)
+            while not node.canonicals and len(node.children) == 1:
+                child = next(iter(node.children.values()))
+                label.extend(child.tokens)
+                node.canonicals = child.canonicals
+                node.children = child.children
+            node.tokens = tuple(label)
+            stack.extend(node.children.values())
+
+    def lookup(self, normalized: str) -> tuple[str, ...]:
+        """Exact lookup; compare every token, including compressed edges."""
+        words = normalized.split()
+        node = self._root
+        pos = 0
+        while pos < len(words):
+            child = node.children.get(words[pos])
+            if child is None:
+                return ()
+            for token in child.tokens:
+                if pos >= len(words) or words[pos] != token:
+                    return ()
+                pos += 1
+            node = child
+        return node.canonicals
+
+    def node_count(self) -> int:
+        """Diagnostic only; not used during requests."""
+        count = 0
+        stack = [self._root]
+        while stack:
+            node = stack.pop()
+            count += 1
+            stack.extend(node.children.values())
+        return count

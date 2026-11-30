@@ -143,13 +143,29 @@ def _read_txt(path: Path) -> list[str]:
 
 def _read_csv_columns(path: Path, buckets: dict[Category, list[str]]) -> None:
     text = path.read_text(encoding="utf-8-sig")
-    for row in csv.DictReader(text.splitlines()):
+    reader = csv.DictReader(text.splitlines())
+    fieldnames = [normalize_text(name) for name in (reader.fieldnames or ()) if name]
+    stem = normalize_text(path.stem)
+    stem_cat: Category | None = None
+    for cat, names in (
+        ("street", ("street", "streets", "duong")),
+        ("ward", ("ward", "wards", "phuong", "xa")),
+        ("province", ("province", "provinces", "tinh")),
+    ):
+        if stem in names:
+            stem_cat = cat  # type: ignore[assignment]
+            break
+
+    for row in reader:
         for key, val in row.items():
-            if not key or not val:
+            if not key or not val or not val.strip():
                 continue
             norm_key = normalize_text(key)
+            if stem_cat is not None and norm_key in ("canonical", "name") and len(fieldnames) == 1:
+                buckets[stem_cat].append(val.strip())
+                continue
             for cat in CATEGORIES:
-                if norm_key in (cat, f"{cat}s") and val.strip():
+                if norm_key in (cat, f"{cat}s"):
                     buckets[cat].append(val.strip())
 
 

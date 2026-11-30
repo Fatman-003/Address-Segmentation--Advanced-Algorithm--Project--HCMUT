@@ -170,6 +170,18 @@ class TestFlexibleLoading(unittest.TestCase):
             self.assertEqual(loaded.lookup_exact("hcm", "province"), [])
             self.assertEqual(loaded.find_best("gm", "province").canonical, "Gamma")  # type: ignore[union-attr]
 
+    def test_loads_single_column_canonical_csvs_matching_database_loader(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "street.csv").write_text("canonical\nGia Thượng\n3/2\n", encoding="utf-8")
+            (root / "ward.csv").write_text("canonical\nBồ Đề\n", encoding="utf-8")
+            (root / "province.csv").write_text("canonical\nHà Nội\n", encoding="utf-8")
+            loaded = AddressDictionary.from_directory(root)
+            self.assertTrue(loaded.contains_canonical("Gia Thượng", "street"))
+            self.assertTrue(loaded.contains_canonical("3/2", "street"))
+            self.assertTrue(loaded.contains_canonical("Bồ Đề", "ward"))
+            self.assertTrue(loaded.contains_canonical("Hà Nội", "province"))
+
     def test_missing_or_empty_directory_raises_error(self):
         with self.assertRaises(FileNotFoundError):
             AddressDictionary.from_directory(Path("/nonexistent/database_dir"))
